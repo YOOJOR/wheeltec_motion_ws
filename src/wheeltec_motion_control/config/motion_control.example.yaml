@@ -6,7 +6,7 @@ wheeltec_motion_controller:
     control_enabled: false # false 时不发布速度
     extrinsics_calibrated: false # 填写并确认本车外参后启用
     navigation_frame: base_link # 底盘控制参考点
-    body_from_base_translation: [0.0, 0.0, 0.0] # m；第一台车 XY 为暂用安装估计，新车须重新测量
+    body_from_base_translation: [0.0, 0.0, 0.0] # m；使用对应部署的外参
     body_from_base_rpy: [0.0, 0.0, 0.0] # rad
 
     # 速度与加速度

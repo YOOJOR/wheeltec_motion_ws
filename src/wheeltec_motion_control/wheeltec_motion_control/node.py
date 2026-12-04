@@ -16,7 +16,7 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from std_srvs.srv import Trigger, SetBool
 from wheeltec_motion_interfaces.action import ExecuteMotion
-from wheeltec_motion_interfaces.msg import MotionStatus, NavigationPath
+from wheeltec_motion_interfaces.msg import ActionHeartbeat, MotionStatus, NavigationPath
 
 CONTROL_PERIOD, FEEDBACK_PERIOD, FUTURE_TOLERANCE = 0.05, 0.2, 0.1
 ZERO = (0.0, 0.0)
@@ -24,6 +24,8 @@ DEFAULTS = {
     'control_enabled': False,
     'extrinsics_calibrated': False,
     'navigation_frame': 'base_link',
+    'world_frame': 'camera_init',
+    'body_frame': 'body',
     'body_from_base_translation': [0.0, 0.0, 0.0],
     'body_from_base_rpy': [0.0, 0.0, 0.0],
     'max_linear_speed': 0.15,
@@ -91,8 +93,6 @@ class MotionNode(Node):
                                                not all(math.isfinite(v) for v in value)):
                 raise ValueError(f'{name} must contain three finite numbers')
             self.p[name] = value
-        if self.p['navigation_frame'] != 'base_link':
-            raise ValueError('navigation_frame must be base_link')
         self.pose = None
         self.pose_stamp = self.pose_received = None
         self.pose_error = 'no pose received'
@@ -103,6 +103,7 @@ class MotionNode(Node):
         self.closing = False
         self.session = self.enabled_stamp_ns = 0
         self.request_stamp_ns = self.request_received = None
+        self.action_heartbeat_stamp = self.action_heartbeat_received = None
         self.path = []
         self.path_limits = ZERO
         self.target = self.output = ZERO
@@ -111,25 +112,28 @@ class MotionNode(Node):
         group = ReentrantCallbackGroup()
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT,
                          durability=DurabilityPolicy.VOLATILE)
-        self.publisher = self.create_publisher(Twist, '/cmd_vel', 1)
+        self.publisher = self.create_publisher(Twist, 'cmd_vel', 1)
         self.odom_subscription = self.create_subscription(
-            Odometry, '/Odometry', self.on_pose, qos, callback_group=group)
+            Odometry, 'Odometry', self.on_pose, qos, callback_group=group)
         self.navigation_subscription = self.create_subscription(
-            NavigationPath, '/wheeltec_motion/navigation/path', self.on_navigation,
+            NavigationPath, 'wheeltec_motion/navigation/path', self.on_navigation,
+            qos, callback_group=group)
+        self.action_heartbeat = self.create_subscription(
+            ActionHeartbeat, 'wheeltec_motion/action_heartbeat', self.on_action_heartbeat,
             qos, callback_group=group)
         self.status_publisher = self.create_publisher(
-            MotionStatus, '/wheeltec_motion/status',
+            MotionStatus, 'wheeltec_motion/status',
             QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.server = ActionServer(
-            self, ExecuteMotion, '/wheeltec_motion/execute',
+            self, ExecuteMotion, 'wheeltec_motion/execute',
             execute_callback=self.execute, goal_callback=self.on_goal,
             cancel_callback=self.on_cancel, handle_accepted_callback=self.on_accepted,
             callback_group=group)
         self.stop_service = self.create_service(
-            Trigger, '/wheeltec_motion/stop', self.on_stop, callback_group=group)
+            Trigger, 'wheeltec_motion/stop', self.on_stop, callback_group=group)
         self.mode_service = self.create_service(
-            SetBool, '/wheeltec_motion/navigation/set_enabled', self.on_navigation_mode,
+            SetBool, 'wheeltec_motion/navigation/set_enabled', self.on_navigation_mode,
             callback_group=group)
         self.timer = self.create_timer(CONTROL_PERIOD, self.tick, callback_group=group)
         self.feedback_timer = self.create_timer(FEEDBACK_PERIOD, self.feedback,
@@ -145,8 +149,8 @@ class MotionNode(Node):
     def on_pose(self, msg):
         with self.lock:
             try:
-                if msg.header.frame_id != 'camera_init' or msg.child_frame_id != 'body':
-                    raise ValueError('expected camera_init/body odometry')
+                if msg.header.frame_id != self.p['world_frame'] or msg.child_frame_id != self.p['body_frame']:
+                    raise ValueError(f"expected {self.p['world_frame']}/{self.p['body_frame']} odometry")
                 if msg.header.stamp.sec < 0 or not 0 <= msg.header.stamp.nanosec < 10**9:
                     raise ValueError('invalid odometry timestamp')
                 stamp = msg.header.stamp.sec*10**9+msg.header.stamp.nanosec
@@ -221,10 +225,10 @@ class MotionNode(Node):
             limits = (msg.max_linear_speed, msg.max_angular_speed)
             points = [(pose.pose.position.x, pose.pose.position.y) for pose in msg.path.poses]
             if (header.stamp.sec < 0 or not 0 <= header.stamp.nanosec < 10**9 or
-                    header.frame_id != 'camera_init' or
+                    header.frame_id != self.p['world_frame'] or
                     not -FUTURE_TOLERANCE <= age <= self.p['navigation_command_timeout'] or
                     not all(math.isfinite(v) and v > 0 for v in limits) or
-                    any(pose.header.frame_id != 'camera_init' or
+                    any(pose.header.frame_id != self.p['world_frame'] or
                         not all(math.isfinite(v) for v in (pose.pose.position.x,
                             pose.pose.position.y, pose.pose.position.z)) for pose in msg.path.poses)):
                 self.finish(ExecuteMotion.Result.STOPPED, 'invalid navigation path')
@@ -291,11 +295,24 @@ class MotionNode(Node):
             self.mode, self.phase, self.reason = MotionStatus.ACTION, 'ACCEPTING', 'relative action accepted'
             self.goal, self.origin, self.origin_yaw = request, self.pose, self.yaw_total
             self.started = self.last_tick = now
+            self.action_heartbeat_stamp = self.action_heartbeat_received = None
+            self.action_accepted_ns = ros_now
             self.remaining, self.cross_track = request.target, 0.0
             self.outcome = None
             self.done.clear()
             self.publish_status()
             return GoalResponse.ACCEPT
+
+    def on_action_heartbeat(self, message):
+        with self.lock:
+            if (self.mode != MotionStatus.ACTION or self.outcome is not None
+                    or not message.id or message.id != self.goal.heartbeat_id):
+                return
+            stamp = message.stamp.sec*10**9 + message.stamp.nanosec
+            age = (self.get_clock().now().nanoseconds-stamp)*1e-9
+            if (stamp > max(self.action_accepted_ns, self.action_heartbeat_stamp or 0)
+                    and -FUTURE_TOLERANCE <= age < self.p['navigation_command_timeout']):
+                self.action_heartbeat_stamp, self.action_heartbeat_received = stamp, time.monotonic()
 
     def on_accepted(self, handle):
         with self.lock:
@@ -352,6 +369,17 @@ class MotionNode(Node):
                     self.finish(ExecuteMotion.Result.CANCELED, 'action canceled')
                     return
                 g = self.goal
+                if g.heartbeat_id:
+                    deadline = p['navigation_command_timeout']
+                    received = self.action_heartbeat_received
+                    if (now - (self.started if received is None else received) >= deadline
+                            or (received is not None and
+                                (ros_now-self.action_heartbeat_stamp)*1e-9 >= deadline)):
+                        self.finish(ExecuteMotion.Result.TIMEOUT, 'action heartbeat timeout')
+                        return
+                    if received is None:
+                        self.publish(ZERO)
+                        return
                 if now-self.started >= (g.timeout_sec or p['default_timeout']):
                     self.finish(ExecuteMotion.Result.TIMEOUT, 'action timeout')
                     return

@@ -6,6 +6,7 @@ observation/decision and carry its original ROS source time.
 """
 import argparse
 import math
+import secrets
 import time
 
 import rclpy
@@ -16,7 +17,7 @@ from wheeltec_motion_interfaces.action import ExecuteMotion
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from std_srvs.srv import SetBool, Trigger
-from wheeltec_motion_interfaces.msg import MotionStatus, NavigationPath
+from wheeltec_motion_interfaces.msg import ActionHeartbeat, MotionStatus, NavigationPath
 
 
 class ServiceRejected(RuntimeError):
@@ -41,9 +42,11 @@ class NavigationClient(Node):
         self.session = None
         self.last_decision_stamp_ns = 0
         self.publisher = self.create_publisher(NavigationPath, prefix+'/navigation/path', 1)
+        self.heartbeat = self.create_publisher(ActionHeartbeat, prefix+'/action_heartbeat', 1)
         self.scan_client = ActionClient(self, ExecuteMotion, prefix+'/execute')
         self.scan_goal_future = self.scan_result_future = None
         self.scan_deadline = None
+        self.scan_heartbeat = 0
         self.mode_client = self.create_client(SetBool, prefix+'/navigation/set_enabled')
         self.stop_client = self.create_client(Trigger, prefix+'/stop')
         self.subscription = self.create_subscription(
@@ -111,37 +114,58 @@ class NavigationClient(Node):
 
     def stop(self, timeout=5.):
         self.session = None
+        self.scan_heartbeat = 0
         return self.call(self.stop_client, Trigger.Request(), timeout)
 
     def start_scan(self, timeout=5.):
-        if not self.scan_client.server_is_ready():
-            raise ServiceUnavailable('scan action server unavailable')
-        goal = ExecuteMotion.Goal()
-        goal.motion_type, goal.target = goal.ROTATE, 2*math.pi
-        goal.max_speed, goal.timeout_sec = self.turn_speed, 45.0
-        self.scan_goal_future = self.scan_client.send_goal_async(goal)
-        self.scan_deadline = time.monotonic()+timeout
+        self.start_rotation(2*math.pi, 45., acceptance_timeout=timeout)
 
-    def scan_complete(self):
-        """Poll acceptance/result without blocking the observation loop."""
+    def start_rotation(self, angle, timeout, *, acceptance_timeout=5.):
+        if not self.scan_client.server_is_ready():
+            raise ServiceUnavailable('rotation action server unavailable')
+        goal = ExecuteMotion.Goal()
+        goal.motion_type, goal.target = goal.ROTATE, angle
+        goal.max_speed, goal.timeout_sec = self.turn_speed, timeout
+        self.scan_heartbeat = secrets.randbits(64) or 1
+        goal.heartbeat_id = self.scan_heartbeat
+        self.scan_result_future = None
+        self.scan_goal_future = self.scan_client.send_goal_async(goal)
+        self.scan_deadline = time.monotonic() + acceptance_timeout
+        self.rotation_timeout = timeout
+
+    def keep_scan_alive(self, stamp_ns):
+        heartbeat = ActionHeartbeat(id=self.scan_heartbeat)
+        heartbeat.stamp.sec, heartbeat.stamp.nanosec = divmod(stamp_ns, 10**9)
+        self.heartbeat.publish(heartbeat)
+
+    def rotation_result(self):
+        """Poll acceptance and result without blocking the observation loop."""
         self.poll()
         if self.scan_result_future is None:
             if not self.scan_goal_future.done():
                 if time.monotonic() > self.scan_deadline:
-                    raise RuntimeError('scan goal response timeout')
-                return False
+                    raise TimeoutError('rotation goal response timeout')
+                return None
             handle = self.scan_goal_future.result()
             if not handle.accepted:
-                raise ServiceRejected('scan action rejected')
+                raise ServiceRejected('rotation action rejected')
             self.scan_result_future = handle.get_result_async()
-            self.scan_deadline = time.monotonic()+47.0
+            self.scan_deadline = time.monotonic() + self.rotation_timeout + 2.
         if not self.scan_result_future.done():
             if time.monotonic() > self.scan_deadline:
-                raise RuntimeError('scan result timeout')
+                raise TimeoutError('rotation result timeout')
+            return None
+        return self.scan_result_future.result()
+
+    def scan_complete(self):
+        try:
+            result = self.rotation_result()
+        except TimeoutError as exc:
+            raise RuntimeError(str(exc)) from exc
+        if result is None:
             return False
-        response = self.scan_result_future.result()
-        if response.status != GoalStatus.STATUS_SUCCEEDED or response.result.code != response.result.SUCCEEDED:
-            raise RuntimeError('scan failed: '+response.result.message)
+        if result.status != GoalStatus.STATUS_SUCCEEDED or result.result.code != result.result.SUCCEEDED:
+            raise RuntimeError('scan failed: '+result.result.message)
         return True
 
     def update(self, points, decision_stamp_ns):
